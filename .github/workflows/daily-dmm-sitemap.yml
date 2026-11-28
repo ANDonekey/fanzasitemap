@@ -1,0 +1,62 @@
+name: Daily DMM Sitemap Delta
+
+on:
+  schedule:
+    # DMM 每天 ~01:00 JST (16:00 UTC) 重建分片，这里在 17:00 UTC (02:00 JST / 01:00 CST) 运行
+    - cron: '0 17 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-delta:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download previous baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p work
+          gh release download baseline -p 'baseline_urls.txt.gz' -D work || true
+
+      - name: Fetch DMM sitemaps & compute delta
+        env:
+          DMM_PROXY: ${{ secrets.DMM_PROXY }}
+        run: |
+          python3 scripts/diff_dmm_sitemap.py --work-dir work
+
+      - name: Publish daily delta release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(date -u +%Y-%m-%d)
+          DELTA_FILE=$(ls work/video_sitemap_delta_*.xml.gz)
+          REMOVED_FILE=$(ls work/removed_*.txt.gz)
+          SUMMARY=$(cat work/summary.txt)
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DELTA_FILE" "$REMOVED_FILE" --clobber
+          else
+            gh release create "$TAG" "$DELTA_FILE" "$REMOVED_FILE" \
+              --title "DMM Sitemap Delta $TAG" \
+              --notes "$SUMMARY"
+          fi
+
+      - name: Update rolling baseline release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view baseline >/dev/null 2>&1; then
+            gh release upload baseline work/baseline_urls_new.txt.gz#baseline_urls.txt.gz --clobber
+          else
+            gh release create baseline work/baseline_urls_new.txt.gz#baseline_urls.txt.gz \
+              --title "Rolling Baseline" \
+              --notes "Latest full URL set for daily diffing"
+          fi
