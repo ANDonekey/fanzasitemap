@@ -6,10 +6,14 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from xml.sax.saxutils import escape
 
 INDEX_URL = "https://video.dmm.co.jp/sitemap_index.xml"
+DEFAULT_URLSET_OPEN = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:video="http://www.google.com/schemas/sitemap-video/1.1">'
 UA = "Mozilla/5.0 (compatible; DmmSitemapSync/1.0)"
+
+RE_URLSET = re.compile(r"<urlset\b[^>]*>")
+RE_URL_BLOCK = re.compile(r"<url\b[^>]*>.*?</url>", re.DOTALL)
+RE_LOC = re.compile(r"<loc>([^<]+)</loc>")
 
 
 def fetch_bytes(url: str, proxy: str = "") -> bytes:
@@ -44,24 +48,36 @@ def main():
     if not shards:
         raise RuntimeError("No video_sitemap shards found (check DMM geo-block / DMM_PROXY)")
 
-    cur_urls = set()
+    urlset_open = DEFAULT_URLSET_OPEN
+    cur_blocks: dict[str, str] = {}
+
     for shard_url in shards:
         raw = fetch_bytes(shard_url, proxy)
         if raw[:2] == b"\x1f\x8b":
             raw = gzip.decompress(raw)
         txt = raw.decode("utf-8", errors="replace")
-        for u in re.findall(r"<loc>([^<]+)</loc>", txt):
-            cur_urls.add(u.strip())
+        if urlset_open == DEFAULT_URLSET_OPEN:
+            m_us = RE_URLSET.search(txt)
+            if m_us:
+                urlset_open = m_us.group(0)
+        for m in RE_URL_BLOCK.finditer(txt):
+            block = m.group(0)
+            m_loc = RE_LOC.search(block)
+            if not m_loc:
+                continue
+            loc = m_loc.group(1).strip()
+            if loc and loc not in cur_blocks:
+                cur_blocks[loc] = block
 
-    added = sorted(cur_urls - prev_urls)
-    removed = sorted(prev_urls - cur_urls) if prev_urls else []
+    added_locs = sorted(u for u in cur_blocks if u not in prev_urls)
+    removed = sorted(prev_urls - set(cur_blocks)) if prev_urls else []
 
     delta_file = work / f"video_sitemap_delta_{today}.xml.gz"
     with gzip.open(delta_file, "wt", encoding="utf-8") as f:
         f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
-        f.write('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n')
-        for u in added:
-            f.write(f"  <url><loc>{escape(u)}</loc></url>\n")
+        f.write(urlset_open + "\n")
+        for u in added_locs:
+            f.write("  " + cur_blocks[u] + "\n")
         f.write("</urlset>\n")
 
     removed_file = work / f"removed_{today}.txt.gz"
@@ -71,14 +87,14 @@ def main():
 
     new_baseline = work / "baseline_urls_new.txt.gz"
     with gzip.open(new_baseline, "wt", encoding="utf-8") as f:
-        for u in sorted(cur_urls):
+        for u in sorted(cur_blocks):
             f.write(u + "\n")
 
     summary = (
         f"Date: {today}\n"
         f"Shards fetched: {len(shards)}\n"
-        f"Total URLs: {len(cur_urls)}\n"
-        f"Added URLs: {len(added)}\n"
+        f"Total URLs: {len(cur_blocks)}\n"
+        f"Added URLs: {len(added_locs)}\n"
         f"Removed URLs: {len(removed)}\n"
     )
     (work / "summary.txt").write_text(summary, encoding="utf-8")
